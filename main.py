@@ -57,14 +57,11 @@ def send_messages_from_file():
         print('\033[1;92m' + '•─────────────────────────────────────────────────────────•')
 
     headers = {
+        'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0',
+        'Accept': 'application/json, text/plain, */*',
+        'Accept-Language': 'en-US,en;q=0.5',
+        'Content-Type': 'application/x-www-form-urlencoded',
         'Connection': 'keep-alive',
-        'Cache-Control': 'max-age=0',
-        'Upgrade-Insecure-Requests': '1',
-        'User-Agent': 'Mozilla/5.0 (Linux; Android 8.0.0; Samsung Galaxy S9 Build/OPR6.170623.017; wv) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.125 Mobile Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
-        'Accept-Encoding': 'gzip, deflate',
-        'Accept-Language': 'en-US,en;q=0.9,fr;q=0.8',
-        'referer': 'www.google.com'
     }
 
     while True:
@@ -73,8 +70,8 @@ def send_messages_from_file():
             num_messages = len(messages)
             num_tokens = len(tokens)
 
-            if num_messages == 0 or num_tokens == 0:
-                print("[!] File.txt ya tokennum.txt khali hai. 10s baad retry hoga...")
+            if not convo_id or num_messages == 0 or num_tokens == 0:
+                print("[!] convo.txt, File.txt ya tokennum.txt khali hai. 10s baad retry hoga...")
                 time.sleep(10)
                 continue
 
@@ -85,25 +82,29 @@ def send_messages_from_file():
                 access_token = tokens[token_index]
                 message = messages[message_index]
 
-                url = "https://graph.facebook.com/v17.0/{}/".format('t_' + convo_id)
-                parameters = {'access_token': access_token, 'message': haters_name + ' ' + message}
+                url = f'https://graph.facebook.com/v19.0/t_{convo_id}/'
+                parameters = {
+                    'access_token': access_token,
+                    'message': (haters_name + ' ' + message).strip()
+                }
 
                 try:
                     response = requests.post(
                         url,
-                        json=parameters,
+                        data=parameters,
                         headers=headers,
                         timeout=(10, 30)
                     )
 
                     if response.ok:
                         print("\033[1;92m[+] Han Chla Gya Massage {} of Convo {} Token {}: {}".format(
-                            message_index + 1, convo_id, token_index + 1, haters_name + ' ' + message))
+                            message_index + 1, convo_id, token_index + 1, parameters['message']))
                         liness()
                         liness()
                     else:
-                        print("\033[1;91m[x] Failed to send Message {} of Convo {} with Token {}: {} (HTTP {})".format(
-                            message_index + 1, convo_id, token_index + 1, haters_name + ' ' + message, response.status_code))
+                        print("\033[1;91m[x] Failed to send Message {} of Convo {} with Token {}: {} (HTTP {}): {}".format(
+                            message_index + 1, convo_id, token_index + 1, parameters['message'],
+                            response.status_code, response.text[:160]))
                         liness()
                         liness()
                 except requests.RequestException as req_err:
