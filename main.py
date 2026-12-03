@@ -1,15 +1,34 @@
 import requests
-import json
 import time
-import sys
-from platform import system
 import os
-import subprocess
+import sys
 import http.server
 import socketserver
 import threading
-import random
+import traceback
+import logging
+import faulthandler
+from datetime import datetime
 
+# ── Diagnostics ──
+faulthandler.enable()   # thread hang hone pe stack dump milega
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    handlers=[
+        logging.FileHandler('sender.log', encoding='utf-8'),
+        logging.StreamHandler(sys.stdout)
+    ]
+)
+log = logging.getLogger(__name__)
+
+STOP = threading.Event()
+
+
+# ═══════════════════════════════════════════════════
+# HTTP KEEP-ALIVE SERVER (daemon thread)
+# ═══════════════════════════════════════════════════
 class MyHandler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -18,92 +37,182 @@ class MyHandler(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(b"-- SERVER RUNNING>>RAJ MISHRA H3R3")
 
     def log_message(self, format, *args):
-        # Continuous ping requests se console logs overflow hone se rokne ke liye
-        return
+        return  # spam rok
+
 
 def execute_server():
-    # Render dynamic port allot karta hai, local pe 3000 chalega
     PORT = int(os.environ.get("PORT", 3000))
-    
     socketserver.TCPServer.allow_reuse_address = True
     with socketserver.TCPServer(("", PORT), MyHandler) as httpd:
-        print("Server running at http://localhost:{}".format(PORT))
+        log.info("HTTP server running at http://localhost:{}".format(PORT))
         httpd.serve_forever()
 
-# Initial message sending function completely removed
 
+# ═══════════════════════════════════════════════════
+# STRONG HEADERS (desktop Firefox — silent block kam)
+# ═══════════════════════════════════════════════════
+HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.5',
+    'Accept-Encoding': 'gzip, deflate, br',
+    'Content-Type': 'application/x-www-form-urlencoded',
+    'Origin': 'https://www.facebook.com',
+    'Referer': 'https://www.facebook.com/',
+    'Sec-Fetch-Dest': 'empty',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Site': 'same-origin',
+    'Connection': 'keep-alive',
+    'Upgrade-Insecure-Requests': '1',
+    'Cache-Control': 'no-cache',
+    'Pragma': 'no-cache',
+}
+
+# Per-token session cache
+SESSIONS = {}
+SESSIONS_LOCK = threading.Lock()
+
+
+def get_session(token):
+    """Per-token session reuse — connection stable rehti hai"""
+    with SESSIONS_LOCK:
+        if token not in SESSIONS:
+            s = requests.Session()
+            s.headers.update(HEADERS)
+            adapter = requests.adapters.HTTPAdapter(
+                pool_connections=5,
+                pool_maxsize=5,
+                max_retries=2,
+            )
+            s.mount('https://', adapter)
+            s.mount('http://', adapter)
+            SESSIONS[token] = s
+            log.info("New session for token ...{}".format(token[-6:]))
+        return SESSIONS[token]
+
+
+def send_one(session, url, parameters):
+    """
+    Ek message bhejta hai.
+    Returns: (success: bool, reason: str|None)
+    """
+    try:
+        response = session.post(url, data=parameters, timeout=(10, 30))
+    except requests.exceptions.Timeout:
+        return False, "TIMEOUT (no response in 30s)"
+    except requests.exceptions.ConnectionError as e:
+        return False, "CONN_ERR: {}".format(str(e)[:120])
+    except requests.exceptions.RequestException as e:
+        return False, "REQ_ERR: {}".format(str(e)[:120])
+
+    if response.status_code != 200:
+        return False, "HTTP {}: {}".format(response.status_code, response.text[:150])
+
+    try:
+        body = response.json() if response.text else {}
+    except ValueError:
+        return False, "BAD_JSON: {}".format(response.text[:100])
+
+    if 'error' in body:
+        return False, "API_ERR: {}".format(str(body['error'])[:180])
+
+    return True, None
+
+
+# ═══════════════════════════════════════════════════
+# MAIN SENDER LOOP
+# ═══════════════════════════════════════════════════
 def send_messages_from_file():
-    with open('convo.txt', 'r') as file:
-        convo_id = file.read().strip()
+    with open('convo.txt') as f:
+        convo_id = f.read().strip()
+    with open('File.txt') as f:
+        messages = [l.strip() for l in f if l.strip()]
+    with open('tokennum.txt') as f:
+        tokens = [l.strip() for l in f if l.strip()]
+    with open('hatersname.txt') as f:
+        haters_name = f.read().strip()
+    with open('time.txt') as f:
+        speed = int(f.read().strip())
 
-    with open('File.txt', 'r') as file:
-        messages = file.readlines()
+    if not messages or not tokens:
+        log.error("Empty File.txt or tokennum.txt — abort")
+        return
 
-    num_messages = len(messages)
+    url_template = "https://graph.facebook.com/v19.0/t_{}/"
+    log.info("Loaded: convo={}, msgs={}, tokens={}, interval={}s".format(
+        convo_id, len(messages), len(tokens), speed))
 
-    with open('tokennum.txt', 'r') as file:
-        tokens = file.readlines()
-    num_tokens = len(tokens)
-    max_tokens = min(num_tokens, num_messages)
+    cycle = 0
+    total_sent = 0
+    total_failed = 0
+    consecutive_failures = 0
 
-    with open('hatersname.txt', 'r') as file:
-        haters_name = file.read().strip()
+    while not STOP.is_set():
+        cycle += 1
+        log.info("=== Cycle {} start (sent={}, failed={}) ===".format(
+            cycle, total_sent, total_failed))
 
-    with open('time.txt', 'r') as file:
-        speed = int(file.read().strip())
+        for message_index, message in enumerate(messages):
+            if STOP.is_set():
+                break
 
-    def liness():
-        print('\033[1;92m' + '•─────────────────────────────────────────────────────────•')
+            token_index = message_index % len(tokens)   # ← saare tokens use honge
+            access_token = tokens[token_index]
 
-    headers = {
-        'Connection': 'keep-alive',
-        'Cache-Control': 'max-age=0',
-        'Upgrade-Insecure-Requests': '1',
-        'User-Agent': 'Mozilla/5.0 (Linux; Android 8.0.0; Samsung Galaxy S9 Build/OPR6.170623.017; wv) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.125 Mobile Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
-        'Accept-Encoding': 'gzip, deflate',
-        'Accept-Language': 'en-US,en;q=0.9,fr;q=0.8',
-        'referer': 'www.google.com'
-    }
+            url = url_template.format('t_' + convo_id)
+            parameters = {
+                'access_token': access_token,
+                'message': '{} {}'.format(haters_name, message),
+            }
 
-    while True:
-        try:
-            for message_index in range(num_messages):
-                token_index = message_index % max_tokens
-                access_token = tokens[token_index].strip()
+            session = get_session(access_token)
+            success, err = send_one(session, url, parameters)
+            ts = datetime.now().strftime('%Y-%m-%d %I:%M:%S %p')
 
-                message = messages[message_index].strip()
+            if success:
+                total_sent += 1
+                consecutive_failures = 0
+                log.info("[{}] ✅ Sent msg {}/{} tok {} | {}{} | total={}".format(
+                    ts, message_index + 1, len(messages), token_index + 1,
+                    haters_name, message[:40], total_sent))
+            else:
+                total_failed += 1
+                consecutive_failures += 1
+                log.error("[{}] ❌ Failed msg {}/{} tok {} | {} | reason={}".format(
+                    ts, message_index + 1, len(messages), token_index + 1,
+                    message[:40], err))
 
-                url = "https://graph.facebook.com/v17.0/{}/".format('t_' + convo_id)
-                parameters = {'access_token': access_token, 'message': haters_name + ' ' + message}
-                response = requests.post(url, json=parameters, headers=headers)
+                # Auto-recovery: 10+ lagataar fail → 60s rest + naye session
+                if consecutive_failures >= 10:
+                    log.warning("10+ consecutive failures — resting 60s, resetting sessions")
+                    with SESSIONS_LOCK:
+                        SESSIONS.clear()
+                    if STOP.wait(60):
+                        break
+                    consecutive_failures = 0
+                    continue
 
-                current_time = time.strftime("\033[1;92mSahi Hai ==> %Y-%m-%d %I:%M:%S %p")
-                if response.ok:
-                    print("\033[1;92m[+] Han Chla Gya Massage {} of Convo {} Token {}: {}".format(
-                        message_index + 1, convo_id, token_index + 1, haters_name + ' ' + message))
-                    liness()
-                    liness()
-                else:
-                    print("\033[1;91m[x] Failed to send Message {} of Convo {} with Token {}: {}".format(
-                        message_index + 1, convo_id, token_index + 1, haters_name + ' ' + message))
-                    liness()
-                    liness()
-                time.sleep(speed)
+            # Interruptible sleep — Ctrl+C turant rukna
+            if STOP.wait(speed):
+                break
 
-            print("\n[+] All messages sent. Restarting the process...\n")
-        except Exception as e:
-            print("[!] An error occurred: {}".format(e))
+        if not STOP.is_set():
+            log.info("=== Cycle {} done. Restarting... ===".format(cycle))
+
 
 def main():
-    server_thread = threading.Thread(target=execute_server)
-    server_thread.daemon = True  # Ensures background HTTP execution alongside the main loop
+    server_thread = threading.Thread(target=execute_server, name="HTTPServer", daemon=True)
     server_thread.start()
 
-    # Initial message sending call removed
+    try:
+        send_messages_from_file()
+    except KeyboardInterrupt:
+        log.info("Interrupted by user — shutting down")
+        STOP.set()
+    except Exception as e:
+        log.exception("FATAL crash in sender: {}".format(e))
+        sys.exit(1)
 
-    # Then, continue with the message sending loop
-    send_messages_from_file()
 
 if __name__ == '__main__':
     main()
